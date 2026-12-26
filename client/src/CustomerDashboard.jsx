@@ -21,10 +21,15 @@ import {
   Clock,
   Zap,
   Sparkles,
-  CheckCheck
+  CheckCheck,
+  FileText,
+  Flag,
+  ShieldAlert
 } from "lucide-react";
+import { PieChart, Pie, Cell, ResponsiveContainer } from "recharts";
 import { Scanner } from "@yudiel/react-qr-scanner";
 import api from "./api";
+import { getDueBadge, printTransactionReceipt } from "./exportUtils";
 
 export default function CustomerDashboard() {
   const navigate = useNavigate();
@@ -51,6 +56,19 @@ export default function CustomerDashboard() {
   const [merchantId, setMerchantId] = useState("");
   const [amount, setAmount] = useState("");
   const [description, setDescription] = useState("");
+  const [highValueOtpThreshold, setHighValueOtpThreshold] = useState(5000);
+  const [showPurchaseOtpModal, setShowPurchaseOtpModal] = useState(false);
+  const [purchaseOtp, setPurchaseOtp] = useState("");
+  const [purchaseOtpCooldown, setPurchaseOtpCooldown] = useState(0);
+  const [sendingPurchaseOtp, setSendingPurchaseOtp] = useState(false);
+
+  // Credit Score & Disputes State
+  const [creditScore, setCreditScore] = useState(null);
+  const [creditLock, setCreditLock] = useState(null);
+  const [overdueCount, setOverdueCount] = useState(0);
+  const [disputeModalTx, setDisputeModalTx] = useState(null);
+  const [disputeReason, setDisputeReason] = useState("");
+  const [disputeBusy, setDisputeBusy] = useState(false);
 
   // Repayment State
   const [repayAmount, setRepayAmount] = useState("");
@@ -90,6 +108,12 @@ export default function CustomerDashboard() {
       if (r.data.balance) {
         setBalance(r.data.balance);
       }
+      if (r.data.creditLock) {
+        setCreditLock(r.data.creditLock);
+      }
+      if (r.data.user) {
+        setUser(r.data.user);
+      }
       if (r.data.user) {
         setUser(r.data.user);
         setAutoSettlementEnabled(Boolean(r.data.user.autoSettlementEnabled));
@@ -100,6 +124,18 @@ export default function CustomerDashboard() {
       setTransactions(r.data.transactions || []);
       if (r.data.settlements) {
         setSettlements(r.data.settlements);
+      }
+      if (r.data.creditScore) {
+        setCreditScore(r.data.creditScore);
+      }
+      if (r.data.creditLock) {
+        setCreditLock(r.data.creditLock);
+      }
+      if (typeof r.data.highValueOtpThreshold === "number") {
+        setHighValueOtpThreshold(r.data.highValueOtpThreshold);
+      }
+      if (typeof r.data.overdueCount === "number") {
+        setOverdueCount(r.data.overdueCount);
       }
     } catch (err) {
       console.error("Dashboard error:", err);
@@ -128,6 +164,12 @@ export default function CustomerDashboard() {
     const interval = setInterval(load, 30000); // Polling every 30s
     return () => clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    if (purchaseOtpCooldown <= 0) return;
+    const t = setTimeout(() => setPurchaseOtpCooldown((c) => c - 1), 1000);
+    return () => clearTimeout(t);
+  }, [purchaseOtpCooldown]);
 
   // ---------------------------------------------
   // QR PARSING & SCANNING
@@ -164,12 +206,90 @@ export default function CustomerDashboard() {
   };
 
   // ---------------------------------------------
-  // CREDIT PURCHASE
+  // CREDIT PURCHASE (with Step-Up OTP for high-value purchases)
   // ---------------------------------------------
+  const requestPurchaseOtp = async (targetMerchantId, numAmount) => {
+    setSendingPurchaseOtp(true);
+    setError("");
+    setMessage("");
+    try {
+      const r = await api.post("/customer/purchase/send-otp", {
+        merchantId: targetMerchantId,
+        amount: numAmount,
+      });
+      setPurchaseOtp("");
+      setShowPurchaseOtpModal(true);
+      setPurchaseOtpCooldown(r.data.resendAfterSeconds || 60);
+      setMessage(r.data.message || "Security OTP sent to your email.");
+    } catch (err) {
+      if (err.response?.data?.retryAfter) {
+        setPurchaseOtpCooldown(err.response.data.retryAfter);
+        setShowPurchaseOtpModal(true);
+      }
+      setError(err.response?.data?.message || "Failed to send purchase verification OTP.");
+    } finally {
+      setSendingPurchaseOtp(false);
+    }
+  };
+
+  const executePurchase = async (otpCode = "") => {
+    const numAmount = Number(amount);
+    setBusy(true);
+    setError("");
+    setMessage("");
+
+    try {
+      const payload = {
+        merchantId,
+        amount: numAmount,
+        description: description || "Credit purchase",
+      };
+      if (otpCode) payload.otp = otpCode;
+
+      const r = await api.post("/customer/purchase", payload);
+
+      if (r.data.balance) {
+        setBalance(r.data.balance);
+      }
+      if (r.data.creditLock) {
+        setCreditLock(r.data.creditLock);
+      }
+      if (r.data.user) {
+        setUser(r.data.user);
+      }
+
+      setShowPurchaseOtpModal(false);
+      setPurchaseOtp("");
+      setMessage(r.data.message || `Payment of ₹${numAmount.toLocaleString("en-IN")} successful!`);
+      setAmount("");
+      setDescription("");
+      setMerchantId("");
+
+      await load();
+    } catch (err) {
+      console.error("Purchase error:", err);
+      if (err.response?.data?.requiresOtp) {
+        setShowPurchaseOtpModal(true);
+      }
+      setError(err.response?.data?.message || "Credit purchase failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const purchase = async (e) => {
     e.preventDefault();
     setError("");
     setMessage("");
+
+    if (creditLock?.creditDisabled || user?.creditDisabled) {
+      setError(
+        creditLock?.creditDisabledReason ||
+          user?.creditDisabledReason ||
+          "Your account is disabled for further credit purchases until your present credit balance is paid."
+      );
+      return;
+    }
 
     if (!merchantId) {
       setError("Please select or scan a merchant.");
@@ -187,30 +307,48 @@ export default function CustomerDashboard() {
       return;
     }
 
-    setBusy(true);
+    if (numAmount >= highValueOtpThreshold) {
+      await requestPurchaseOtp(merchantId, numAmount);
+      return;
+    }
 
+    await executePurchase();
+  };
+
+  const confirmHighValuePurchase = async (e) => {
+    e.preventDefault();
+    if (!/^\d{6}$/.test(purchaseOtp.trim())) {
+      setError("Please enter the 6-digit security OTP.");
+      return;
+    }
+    await executePurchase(purchaseOtp.trim());
+  };
+
+  // ---------------------------------------------
+  // RAISE TRANSACTION DISPUTE
+  // ---------------------------------------------
+  const submitDispute = async (e) => {
+    e.preventDefault();
+    if (!disputeModalTx) return;
+    if (disputeReason.trim().length < 5) {
+      setError("Please enter a clear dispute reason (at least 5 characters).");
+      return;
+    }
+    setDisputeBusy(true);
+    setError("");
+    setMessage("");
     try {
-      const r = await api.post("/customer/purchase", {
-        merchantId,
-        amount: numAmount,
-        description: description || "Credit purchase",
+      const r = await api.post(`/customer/transactions/${disputeModalTx._id}/dispute`, {
+        reason: disputeReason.trim(),
       });
-
-      if (r.data.balance) {
-        setBalance(r.data.balance);
-      }
-
-      setMessage(r.data.message || `Payment of ₹${numAmount.toLocaleString("en-IN")} successful!`);
-      setAmount("");
-      setDescription("");
-      setMerchantId("");
-
+      setMessage(r.data.message || "Dispute submitted successfully.");
+      setDisputeModalTx(null);
+      setDisputeReason("");
       await load();
     } catch (err) {
-      console.error("Purchase error:", err);
-      setError(err.response?.data?.message || "Credit purchase failed.");
+      setError(err.response?.data?.message || "Unable to submit dispute.");
     } finally {
-      setBusy(false);
+      setDisputeBusy(false);
     }
   };
 
@@ -243,6 +381,12 @@ export default function CustomerDashboard() {
 
       if (r.data.balance) {
         setBalance(r.data.balance);
+      }
+      if (r.data.creditLock) {
+        setCreditLock(r.data.creditLock);
+      }
+      if (r.data.user) {
+        setUser(r.data.user);
       }
 
       setMessage(r.data.message || `Repayment of ₹${numRepay.toLocaleString("en-IN")} recorded successfully!`);
@@ -530,6 +674,25 @@ export default function CustomerDashboard() {
           {message}
         </div>
       )}
+      {(creditLock?.creditDisabled || user?.creditDisabled) && (
+        <div className="alert error" style={{ width: "86%", margin: "16px auto 0", flexDirection: "column", alignItems: "flex-start", gap: "4px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", fontWeight: 700 }}>
+            <ShieldAlert size={18} />
+            Account Disabled for Further Credit Purchases
+          </div>
+          <span style={{ fontSize: "13px" }}>
+            {creditLock?.creditDisabledReason ||
+              user?.creditDisabledReason ||
+              `You have unpaid credit from over 5 days ago. Pay your present balance of ₹${outstanding.toLocaleString("en-IN")} to re-enable credit purchases.`}
+          </span>
+        </div>
+      )}
+      {overdueCount > 0 && !(creditLock?.creditDisabled || user?.creditDisabled) && (
+        <div className="alert error" style={{ width: "86%", margin: "16px auto 0" }}>
+          <AlertCircle size={18} style={{ marginRight: "8px", verticalAlign: "middle" }} />
+          You have <strong>&nbsp;{overdueCount}&nbsp;</strong> overdue transaction{overdueCount === 1 ? "" : "s"}. Please repay soon to protect your credit score.
+        </div>
+      )}
 
       {/* ========================================================================= */}
       {/* STATS CARDS */}
@@ -561,6 +724,76 @@ export default function CustomerDashboard() {
           <small>{utilizationPct > 70 ? "High credit utilization" : "Healthy credit balance"}</small>
         </div>
       </div>
+
+      {/* ========================================================================= */}
+      {/* SIMULATED CREDIT SCORE & UTILIZATION INSIGHTS */}
+      {/* ========================================================================= */}
+      {creditScore && (() => {
+        const score = creditScore.score || 650;
+        const pct = Math.max(0, Math.min(100, Math.round(((score - 300) / 600) * 100)));
+        const scoreColor = score >= 780 ? "#16a34a" : score >= 700 ? "#2563eb" : score >= 600 ? "#d97706" : "#dc2626";
+        const gaugeData = [
+          { name: "Score", value: pct },
+          { name: "Remaining", value: 100 - pct },
+        ];
+        return (
+          <section className="panel" style={{ width: "86%", margin: "24px auto 0" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "20px" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "20px", flexWrap: "wrap" }}>
+                <div style={{ width: "170px", height: "110px", position: "relative" }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={gaugeData}
+                        startAngle={180}
+                        endAngle={0}
+                        cx="50%"
+                        cy="88%"
+                        innerRadius={52}
+                        outerRadius={72}
+                        dataKey="value"
+                        stroke="none"
+                      >
+                        <Cell fill={scoreColor} />
+                        <Cell fill="#e2e8f0" />
+                      </Pie>
+                    </PieChart>
+                  </ResponsiveContainer>
+                  <div style={{ position: "absolute", left: 0, right: 0, bottom: "12px", textAlign: "center" }}>
+                    <div style={{ fontSize: "26px", fontWeight: 800, color: scoreColor, lineHeight: 1 }}>{score}</div>
+                    <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>of 900</div>
+                  </div>
+                </div>
+                <div>
+                  <h2 style={{ margin: "0 0 4px" }}>Simulated Credit Score</h2>
+                  <p className="muted" style={{ margin: "0 0 8px" }}>
+                    Rating:{" "}
+                    <span style={{ fontWeight: 700, color: scoreColor }}>{creditScore.rating}</span>
+                  </p>
+                  <small className="muted">Calculated from utilization, repayment punctuality, and disputes.</small>
+                </div>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "10px", flex: "1", minWidth: "280px" }}>
+                {(creditScore.factors || []).map((f) => (
+                  <div
+                    key={f.label}
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      background: "#f8fafc",
+                      border: `1px solid ${f.status === "good" ? "#bbf7d0" : f.status === "bad" ? "#fecaca" : f.status === "warn" ? "#fde68a" : "#e2e8f0"}`,
+                    }}
+                  >
+                    <div style={{ fontSize: "12px", fontWeight: 700, color: "#0f172a" }}>{f.label}</div>
+                    <div style={{ fontSize: "12px", color: "#475569", marginTop: "2px" }}>{f.detail}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* ========================================================================= */}
       {/* MAIN ACTIONS GRID: CREDIT PURCHASE & REPAYMENT */}
@@ -709,12 +942,35 @@ export default function CustomerDashboard() {
               />
             </div>
 
+            {Number(amount) >= highValueOtpThreshold && (
+              <div className="alert info" style={{ marginBottom: "12px", fontSize: "12.5px" }}>
+                <ShieldAlert size={16} style={{ marginRight: "6px", flexShrink: 0 }} />
+                Purchases of ₹{highValueOtpThreshold.toLocaleString("en-IN")}+ require an email OTP confirmation.
+              </div>
+            )}
+
             <button
               type="submit"
               className="primary purchase-submit-btn"
-              disabled={busy || !merchantId || !amount || Number(amount) <= 0 || Number(amount) > available}
+              disabled={
+                Boolean(creditLock?.creditDisabled || user?.creditDisabled) ||
+                busy ||
+                sendingPurchaseOtp ||
+                !merchantId ||
+                !amount ||
+                Number(amount) <= 0 ||
+                Number(amount) > available
+              }
             >
-              {busy ? "Processing Purchase..." : `Pay ₹${Number(amount || 0).toLocaleString("en-IN")} on Credit`}
+              {creditLock?.creditDisabled || user?.creditDisabled
+                ? "Credit Disabled — Repay Present Dues"
+                : busy || sendingPurchaseOtp
+                  ? sendingPurchaseOtp
+                    ? "Sending Security OTP..."
+                    : "Processing Purchase..."
+                  : Number(amount) >= highValueOtpThreshold
+                    ? `Verify OTP & Pay ₹${Number(amount || 0).toLocaleString("en-IN")}`
+                    : `Pay ₹${Number(amount || 0).toLocaleString("en-IN")} on Credit`}
             </button>
           </form>
         </section>
@@ -1068,33 +1324,188 @@ export default function CustomerDashboard() {
         </div>
 
         {transactions.length ? (
-          transactions.map((t, i) => (
-            <div className="list-row" key={t._id || i}>
-              <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
-                <div className={`tx-type-icon ${t.status === "paid" ? "tx-paid" : "tx-credit"}`}>
-                  {t.status === "paid" ? <Check size={16} /> : <CreditCard size={16} />}
+          transactions.map((t, i) => {
+            const dueBadge = getDueBadge(t);
+            return (
+              <div className="list-row" key={t._id || i} style={{ flexWrap: "wrap", gap: "12px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
+                  <div className={`tx-type-icon ${t.status === "paid" ? "tx-paid" : "tx-credit"}`}>
+                    {t.status === "paid" ? <Check size={16} /> : <CreditCard size={16} />}
+                  </div>
+                  <div>
+                    <b>{t.description || t.reference || "Credit Purchase"}</b>
+                    <p>
+                      {t.merchant ? `Merchant: ${t.merchant.name}` : "Direct Transaction"} • Ref: {t.reference}
+                    </p>
+                    <small>
+                      {t.createdAt ? new Date(t.createdAt).toLocaleString() : ""}
+                      {t.dueDate ? ` • Due: ${new Date(t.dueDate).toLocaleDateString("en-IN")}` : ""}
+                    </small>
+                    {t.disputeNote && (
+                      <div style={{ fontSize: "12px", color: "#991b1b", marginTop: "4px" }}>
+                        Dispute{t.disputeResolution ? ` (${t.disputeResolution.toUpperCase()})` : ""}: {t.disputeNote}
+                      </div>
+                    )}
+                  </div>
                 </div>
-                <div>
-                  <b>{t.description || t.reference || "Credit Purchase"}</b>
-                  <p>
-                    {t.merchant ? `Merchant: ${t.merchant.name}` : "Direct Transaction"} • Ref: {t.reference}
-                  </p>
-                  <small>{t.createdAt ? new Date(t.createdAt).toLocaleString() : ""}</small>
-                </div>
-              </div>
 
-              <div style={{ textAlign: "right" }}>
-                <strong style={{ fontSize: "16px" }}>₹{Number(t.amount || 0).toLocaleString("en-IN")}</strong>
-                <p style={{ marginTop: "4px" }}>
-                  <span className={`badge badge-${t.status}`}>{t.status?.toUpperCase()}</span>
-                </p>
+                <div style={{ textAlign: "right" }}>
+                  <strong style={{ fontSize: "16px" }}>₹{Number(t.amount || 0).toLocaleString("en-IN")}</strong>
+                  <div style={{ marginTop: "4px", display: "flex", gap: "6px", justifyContent: "flex-end", flexWrap: "wrap" }}>
+                    {dueBadge && (
+                      <span className={`badge ${dueBadge.type === "overdue" ? "badge-rejected" : "badge-pending"}`}>
+                        {dueBadge.label}
+                      </span>
+                    )}
+                    <span className={`badge badge-${t.status}`}>{t.status?.toUpperCase()}</span>
+                  </div>
+                  <div style={{ marginTop: "8px", display: "flex", gap: "6px", justifyContent: "flex-end", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="secondary small"
+                      onClick={() => printTransactionReceipt(t, { customerName: user?.name })}
+                    >
+                      <FileText size={13} style={{ marginRight: "4px" }} /> Receipt
+                    </button>
+                    {t.status !== "disputed" && (
+                      <button
+                        type="button"
+                        className="danger small"
+                        onClick={() => {
+                          setDisputeModalTx(t);
+                          setDisputeReason("");
+                        }}
+                      >
+                        <Flag size={13} style={{ marginRight: "4px" }} /> Dispute
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         ) : (
           <p className="muted">No transactions recorded yet.</p>
         )}
       </section>
+
+      {/* ========================================================================= */}
+      {/* STEP-UP OTP MODAL FOR HIGH-VALUE PURCHASES */}
+      {/* ========================================================================= */}
+      {showPurchaseOtpModal && (
+        <div className="modal-overlay" onClick={() => !busy && setShowPurchaseOtpModal(false)}>
+          <div className="modal-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "440px" }}>
+            <div className="modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <ShieldAlert size={20} color="#2563eb" />
+                <h3 style={{ margin: 0 }}>Confirm High-Value Purchase</h3>
+              </div>
+              <button className="close-btn" disabled={busy} onClick={() => setShowPurchaseOtpModal(false)}>
+                ✕
+              </button>
+            </div>
+            <form onSubmit={confirmHighValuePurchase}>
+              <div className="modal-body">
+                <p style={{ margin: "0 0 12px", fontSize: "14px", color: "#334155" }}>
+                  Enter the 6-digit security OTP sent to <strong>{user?.email}</strong> to authorize your purchase of{" "}
+                  <strong>₹{Number(amount || 0).toLocaleString("en-IN")}</strong>.
+                </p>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  placeholder="000000"
+                  value={purchaseOtp}
+                  onChange={(e) => setPurchaseOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  style={{
+                    width: "100%",
+                    padding: "12px",
+                    textAlign: "center",
+                    fontSize: "22px",
+                    letterSpacing: "8px",
+                    fontWeight: 700,
+                    border: "1px solid #d1d5db",
+                    borderRadius: "8px",
+                  }}
+                />
+                <button
+                  type="button"
+                  className="secondary small"
+                  disabled={sendingPurchaseOtp || purchaseOtpCooldown > 0}
+                  onClick={() => requestPurchaseOtp(merchantId, Number(amount))}
+                  style={{ marginTop: "10px" }}
+                >
+                  {purchaseOtpCooldown > 0 ? `Resend OTP in ${purchaseOtpCooldown}s` : sendingPurchaseOtp ? "Sending..." : "Resend OTP"}
+                </button>
+              </div>
+              <div className="modal-footer">
+                <button type="submit" className="primary" disabled={busy || purchaseOtp.length !== 6}>
+                  {busy ? "Verifying & Paying..." : "Verify & Pay"}
+                </button>
+                <button type="button" className="secondary" disabled={busy} onClick={() => setShowPurchaseOtpModal(false)}>
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* RAISE DISPUTE MODAL */}
+      {/* ========================================================================= */}
+      {disputeModalTx && (
+        <div className="modal-overlay" onClick={() => !disputeBusy && setDisputeModalTx(null)}>
+          <div className="modal-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "460px" }}>
+            <div className="modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <Flag size={18} color="#dc2626" />
+                <h3 style={{ margin: 0 }}>Raise Transaction Dispute</h3>
+              </div>
+              <button className="close-btn" disabled={disputeBusy} onClick={() => setDisputeModalTx(null)}>
+                ✕
+              </button>
+            </div>
+            <form onSubmit={submitDispute}>
+              <div className="modal-body">
+                <p style={{ margin: "0 0 10px", fontSize: "14px" }}>
+                  Disputing <strong>{disputeModalTx.reference}</strong> for{" "}
+                  <strong>₹{Number(disputeModalTx.amount || 0).toLocaleString("en-IN")}</strong>
+                  {disputeModalTx.merchant?.name ? ` at ${disputeModalTx.merchant.name}` : ""}.
+                </p>
+                <label style={{ display: "block", fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>
+                  Reason for Dispute
+                </label>
+                <textarea
+                  required
+                  minLength={5}
+                  rows={4}
+                  value={disputeReason}
+                  onChange={(e) => setDisputeReason(e.target.value)}
+                  placeholder="Describe the issue (e.g. duplicate charge, wrong amount, goods not received)"
+                  style={{
+                    width: "100%",
+                    padding: "10px 12px",
+                    border: "1px solid #d1d5db",
+                    borderRadius: "8px",
+                    fontSize: "14px",
+                    resize: "vertical",
+                  }}
+                />
+              </div>
+              <div className="modal-footer">
+                <button type="submit" className="danger" disabled={disputeBusy}>
+                  {disputeBusy ? "Submitting..." : "Submit Dispute"}
+                </button>
+                <button type="button" className="secondary" disabled={disputeBusy} onClick={() => setDisputeModalTx(null)}>
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* ========================================================================= */}
       {/* QR SCANNER MODAL */}

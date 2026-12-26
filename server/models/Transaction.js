@@ -57,6 +57,26 @@ const schema = new mongoose.Schema({
 
   disputeNote: String,
 
+  disputeRaisedBy: {
+    type: String,
+    enum: ['customer', 'admin', ''],
+    default: ''
+  },
+
+  disputeRaisedAt: Date,
+
+  disputeResolvedAt: Date,
+
+  disputeResolution: {
+    type: String,
+    default: ''
+  },
+
+  lastReminderKey: {
+    type: String,
+    default: ''
+  },
+
   createdAt: {
     type: Date,
     default: Date.now

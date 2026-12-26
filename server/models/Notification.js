@@ -16,6 +16,8 @@ const schema = new mongoose.Schema({
       'repayment',
       'settlement',
       'kyc',
+      'dispute',
+      'reminder',
       'account',
       'system'
     ],

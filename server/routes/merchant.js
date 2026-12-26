@@ -4,7 +4,7 @@ import { kycUpload, processUploadedFile } from '../middleware/upload.js';
 import User from '../models/User.js';
 import Transaction from '../models/Transaction.js';
 import Repayment from '../models/Repayment.js';
-import { ref, notifyUser } from '../utils.js';
+import { ref, notifyUser, syncCustomerCreditLock } from '../utils.js';
 
 const router = Router();
 router.use(auth, roles('merchant'));
@@ -14,7 +14,9 @@ router.get('/dashboard', async (req, res) => {
   const total = sales.reduce((s, t) => s + t.amount, 0);
   const settled = sales.filter(t => t.settlementStatus === 'settled').reduce((s, t) => s + t.amount, 0);
   const pendingSettlement = sales.filter(t => t.settlementStatus !== 'settled' && t.status !== 'disputed').reduce((s, t) => s + t.amount, 0);
-  const customers = await User.find({ role: 'customer', kycStatus: 'approved' }).select('name email creditLimit');
+  const rawCustomers = await User.find({ role: 'customer', kycStatus: 'approved' }).select('name email creditLimit creditDisabled creditDisabledReason');
+  await Promise.all(rawCustomers.map((c) => syncCustomerCreditLock(c._id)));
+  const customers = await User.find({ role: 'customer', kycStatus: 'approved' }).select('name email creditLimit creditDisabled creditDisabledReason');
   const user = await User.findById(req.user._id).select('-password');
   res.json({ user, sales, total, settled, pendingSettlement, customers });
 });
@@ -48,6 +50,13 @@ router.post('/sale', async (req, res) => {
   const customer = await User.findOne({ _id: req.body.customerId, role: 'customer', kycStatus: 'approved' });
   const amount = Number(req.body.amount), due = new Date(req.body.dueDate);
   if (!customer || !amount || amount <= 0 || Number.isNaN(due.getTime())) return res.status(400).json({ message: 'Invalid sale data' });
+  const creditLock = await syncCustomerCreditLock(customer._id);
+  if (creditLock.creditDisabled) {
+    return res.status(403).json({
+      creditDisabled: true,
+      message: `This customer's account is disabled for further credit purchases until their present balance of ₹${creditLock.totalOutstanding.toLocaleString('en-IN')} is paid.`
+    });
+  }
   const tx = await Transaction.aggregate([{ $match: { customer: customer._id, status: 'approved' } }, { $group: { _id: null, total: { $sum: '$amount' } } }]);
   const rp = await Repayment.aggregate([{ $match: { customer: customer._id } }, { $group: { _id: null, total: { $sum: '$amount' } } }]);
   const outstanding = Math.max(0, (tx[0]?.total || 0) - (rp[0]?.total || 0));

@@ -1,16 +1,18 @@
 import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ShieldCheck, RefreshCw, LogOut, Trash2, AlertTriangle, UserX } from "lucide-react";
+import { ShieldCheck, RefreshCw, LogOut, Trash2, AlertTriangle, Download, Zap, Bell, Flag, FileText, History } from "lucide-react";
 import api from "./api";
+import { downloadCsv, getDueBadge, printTransactionReceipt } from "./exportUtils";
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
-  const [data, setData] = useState({ users: [], transactions: [], stats: {} });
+  const [data, setData] = useState({ users: [], transactions: [], auditLogs: [], stats: {} });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [filterRole, setFilterRole] = useState("all"); // 'all', 'customer', 'merchant'
   const [searchQuery, setSearchQuery] = useState("");
+  const [txFilter, setTxFilter] = useState("all"); // 'all', 'disputed', 'overdue'
   const [selectedUser, setSelectedUser] = useState(null);
   const [limitModalUser, setLimitModalUser] = useState(null);
   const [newCreditLimit, setNewCreditLimit] = useState("");
@@ -18,6 +20,11 @@ export default function AdminDashboard() {
   const [imgError, setImgError] = useState(false);
   const [deleteModalUser, setDeleteModalUser] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const [jobBusy, setJobBusy] = useState("");
+  const [disputeModalTx, setDisputeModalTx] = useState(null); // { tx, mode: 'flag' | 'resolve' }
+  const [disputeNote, setDisputeNote] = useState("");
+  const [disputeResolution, setDisputeResolution] = useState("refunded");
+  const [disputeBusy, setDisputeBusy] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -98,6 +105,65 @@ export default function AdminDashboard() {
     }
   };
 
+  const handleRunAutoSettlement = async () => {
+    setJobBusy("settlement");
+    setError("");
+    setSuccess("");
+    try {
+      const res = await api.post("/admin/auto-settlement/run", {});
+      setSuccess(res.data?.message || "Auto settlement completed.");
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.message || "Failed to trigger auto settlement.");
+    } finally {
+      setJobBusy("");
+    }
+  };
+
+  const handleSendReminders = async () => {
+    setJobBusy("reminders");
+    setError("");
+    setSuccess("");
+    try {
+      const res = await api.post("/admin/reminders/run", {});
+      setSuccess(res.data?.message || "Due-date reminders processed.");
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.message || "Failed to send due-date reminders.");
+    } finally {
+      setJobBusy("");
+    }
+  };
+
+  const handleSubmitDisputeModal = async (e) => {
+    e.preventDefault();
+    if (!disputeModalTx) return;
+    setDisputeBusy(true);
+    setError("");
+    setSuccess("");
+    try {
+      if (disputeModalTx.mode === "flag") {
+        await api.patch(`/admin/transaction/${disputeModalTx.tx._id}/dispute`, {
+          note: disputeNote.trim() || "Admin marked disputed",
+        });
+        setSuccess(`Transaction ${disputeModalTx.tx.reference} marked as disputed. Customer & merchant notified.`);
+      } else {
+        const res = await api.patch(`/admin/transaction/${disputeModalTx.tx._id}/dispute/resolve`, {
+          resolution: disputeResolution,
+          note: disputeNote.trim(),
+        });
+        setSuccess(res.data?.message || "Dispute resolved.");
+      }
+      setDisputeModalTx(null);
+      setDisputeNote("");
+      await load();
+    } catch (err) {
+      setError(err.response?.data?.message || "Dispute action failed.");
+    } finally {
+      setDisputeBusy(false);
+    }
+  };
+
   const openDocViewer = async (user) => {
     setSelectedUser(user);
     setActiveDocIndex(0);
@@ -171,7 +237,13 @@ export default function AdminDashboard() {
           <h1>Admin Dashboard</h1>
           <p className="muted">System administration & KYC Verification</p>
         </div>
-        <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+        <div style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
+          <button className="secondary small" onClick={handleRunAutoSettlement} disabled={Boolean(jobBusy)}>
+            <Zap size={14} style={{ marginRight: "4px" }} /> {jobBusy === "settlement" ? "Running..." : "Run Auto-Settlement"}
+          </button>
+          <button className="secondary small" onClick={handleSendReminders} disabled={Boolean(jobBusy)}>
+            <Bell size={14} style={{ marginRight: "4px" }} /> {jobBusy === "reminders" ? "Sending..." : "Send Due Reminders"}
+          </button>
           <button className="secondary small" onClick={load} disabled={loading}>
             <RefreshCw size={14} style={{ marginRight: "4px" }} /> {loading ? "Refreshing..." : "Refresh"}
           </button>
@@ -224,6 +296,27 @@ export default function AdminDashboard() {
           value={`₹${Number(s.totalSales || 0).toLocaleString()}`}
           sub="Platform transaction volume"
         />
+        <div onClick={() => setTxFilter("disputed")} style={{ cursor: "pointer" }} title="View disputed transactions">
+          <Card
+            title="Disputed"
+            value={s.disputedCount || 0}
+            sub="Open disputes (click to filter)"
+          />
+        </div>
+        <div onClick={() => setTxFilter("overdue")} style={{ cursor: "pointer" }} title="View overdue transactions">
+          <Card
+            title="Overdue"
+            value={s.overdueCount || 0}
+            sub="Past due date (click to filter)"
+          />
+        </div>
+        <div onClick={() => setUserRoleFilter("customer")} style={{ cursor: "pointer" }} title="View customers">
+          <Card
+            title="Credit Disabled"
+            value={s.disabledCustomers || 0}
+            sub="Unpaid over 5 days"
+          />
+        </div>
       </div>
 
       {/* KYC Verification Queue for Both Merchants and Customers */}
@@ -370,10 +463,22 @@ export default function AdminDashboard() {
                     <span className={`badge badge-${u.kycStatus || "pending"}`}>
                       {(u.kycStatus || "pending").toUpperCase()}
                     </span>
+                    {u.role === "customer" && u.creditDisabled && (
+                      <span className="badge badge-rejected" title={u.creditDisabledReason || "Disabled for credit purchases"}>
+                        CREDIT DISABLED
+                      </span>
+                    )}
                   </div>
                   <p>{u.email} {u.phone ? `• ${u.phone}` : ""}</p>
                   {u.role === "customer" && (
-                    <small>Credit Limit: ₹{Number(u.creditLimit || 0).toLocaleString()}</small>
+                    <small>
+                      Credit Limit: ₹{Number(u.creditLimit || 0).toLocaleString()}
+                      {u.creditDisabled && u.creditDisabledReason ? (
+                        <span style={{ color: "#991b1b", display: "block", marginTop: "2px" }}>
+                          {u.creditDisabledReason}
+                        </span>
+                      ) : null}
+                    </small>
                   )}
                 </div>
 
@@ -437,32 +542,251 @@ export default function AdminDashboard() {
         )}
       </section>
 
-      {/* Recent Transactions */}
+      {/* Recent Transactions & Dispute Management */}
       <section className="panel">
-        <h2>Recent Platform Transactions</h2>
-        {data.transactions?.length ? (
-          data.transactions.map((t, i) => (
-            <div className="list-row" key={t._id || i}>
-              <div>
-                <b>{t.reference || "Transaction"}</b>
-                <p>
-                  {t.customer?.name || "Customer"} → {t.merchant?.name || "Merchant"}
-                  {t.description ? ` • ${t.description}` : ""}
-                </p>
-                <small>{new Date(t.createdAt).toLocaleString()}</small>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px", marginBottom: "18px" }}>
+          <div>
+            <h2 style={{ margin: 0 }}>Recent Platform Transactions</h2>
+            <p className="muted" style={{ margin: "2px 0 0" }}>
+              Monitor platform credit sales, overdue bills, and resolve disputes.
+            </p>
+          </div>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+            <div className="tab-filters">
+              <button className={`filter-btn ${txFilter === "all" ? "active" : ""}`} onClick={() => setTxFilter("all")}>
+                All ({data.transactions?.length || 0})
+              </button>
+              <button className={`filter-btn ${txFilter === "disputed" ? "active" : ""}`} onClick={() => setTxFilter("disputed")}>
+                Disputed ({(data.transactions || []).filter((t) => t.status === "disputed").length})
+              </button>
+              <button className={`filter-btn ${txFilter === "overdue" ? "active" : ""}`} onClick={() => setTxFilter("overdue")}>
+                Overdue ({(data.transactions || []).filter((t) => getDueBadge(t)?.type === "overdue").length})
+              </button>
+            </div>
+            <button
+              type="button"
+              className="secondary small"
+              onClick={() =>
+                downloadCsv(
+                  "platform-users.csv",
+                  ["Name", "Email", "Role", "KYC Status", "Email Verified", "Credit Limit (INR)", "Auto Settlement"],
+                  users.map((u) => [
+                    u.name || "",
+                    u.email || "",
+                    u.role || "",
+                    u.kycStatus || "",
+                    u.emailVerified ? "Yes" : "No",
+                    u.creditLimit || 0,
+                    u.autoSettlementEnabled ? "Enabled" : "Disabled",
+                  ])
+                )
+              }
+            >
+              <Download size={14} style={{ marginRight: "4px" }} /> Users CSV
+            </button>
+            <button
+              type="button"
+              className="secondary small"
+              onClick={() =>
+                downloadCsv(
+                  "platform-transactions.csv",
+                  ["Reference", "Date", "Due Date", "Customer", "Merchant", "Description", "Amount (INR)", "Paid (INR)", "Status", "Settlement", "Dispute Note", "Resolution"],
+                  (data.transactions || []).map((t) => [
+                    t.reference || "",
+                    t.createdAt ? new Date(t.createdAt).toLocaleString("en-IN") : "",
+                    t.dueDate ? new Date(t.dueDate).toLocaleDateString("en-IN") : "",
+                    t.customer?.name || "",
+                    t.merchant?.name || "",
+                    t.description || "",
+                    t.amount || 0,
+                    t.paidAmount || 0,
+                    t.status || "",
+                    t.settlementStatus || "",
+                    t.disputeNote || "",
+                    t.disputeResolution || "",
+                  ])
+                )
+              }
+            >
+              <Download size={14} style={{ marginRight: "4px" }} /> Transactions CSV
+            </button>
+          </div>
+        </div>
+        {(() => {
+          const filteredTx = (data.transactions || []).filter((t) => {
+            if (txFilter === "disputed") return t.status === "disputed";
+            if (txFilter === "overdue") return getDueBadge(t)?.type === "overdue";
+            return true;
+          });
+          if (!filteredTx.length) {
+            return <p className="muted">No transactions match the current filter.</p>;
+          }
+          return filteredTx.map((t, i) => {
+            const dueBadge = getDueBadge(t);
+            return (
+              <div className="list-row" key={t._id || i} style={{ flexWrap: "wrap", gap: "12px" }}>
+                <div>
+                  <b>{t.reference || "Transaction"}</b>
+                  <p>
+                    {t.customer?.name || "Customer"} → {t.merchant?.name || "Merchant"}
+                    {t.description ? ` • ${t.description}` : ""}
+                  </p>
+                  <small>
+                    {new Date(t.createdAt).toLocaleString()}
+                    {t.dueDate ? ` • Due: ${new Date(t.dueDate).toLocaleDateString("en-IN")}` : ""}
+                  </small>
+                  {t.disputeNote && (
+                    <div style={{ fontSize: "12px", color: "#991b1b", marginTop: "4px" }}>
+                      Dispute{t.disputeRaisedBy ? ` by ${t.disputeRaisedBy}` : ""}{t.disputeResolution ? ` (${t.disputeResolution.toUpperCase()})` : ""}: {t.disputeNote}
+                    </div>
+                  )}
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <strong>₹{Number(t.amount || 0).toLocaleString()}</strong>
+                  <div style={{ marginTop: "4px", display: "flex", gap: "6px", justifyContent: "flex-end", flexWrap: "wrap" }}>
+                    {dueBadge && (
+                      <span className={`badge ${dueBadge.type === "overdue" ? "badge-rejected" : "badge-pending"}`}>
+                        {dueBadge.label}
+                      </span>
+                    )}
+                    <span className={`badge badge-${t.status}`}>{t.status?.toUpperCase()}</span>
+                  </div>
+                  <div style={{ marginTop: "8px", display: "flex", gap: "6px", justifyContent: "flex-end", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="secondary small"
+                      onClick={() => printTransactionReceipt(t)}
+                    >
+                      <FileText size={13} style={{ marginRight: "4px" }} /> Receipt
+                    </button>
+                    {t.status === "disputed" ? (
+                      <button
+                        type="button"
+                        className="primary small"
+                        onClick={() => {
+                          setDisputeModalTx({ tx: t, mode: "resolve" });
+                          setDisputeResolution("refunded");
+                          setDisputeNote("");
+                        }}
+                      >
+                        Resolve Dispute
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="danger small"
+                        onClick={() => {
+                          setDisputeModalTx({ tx: t, mode: "flag" });
+                          setDisputeNote("");
+                        }}
+                      >
+                        <Flag size={13} style={{ marginRight: "4px" }} /> Dispute
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
-              <div style={{ textAlign: "right" }}>
-                <strong>₹{Number(t.amount || 0).toLocaleString()}</strong>
-                <p>
-                  <span className={`badge badge-${t.status}`}>{t.status?.toUpperCase()}</span>
-                </p>
+            );
+          });
+        })()}
+      </section>
+
+      {/* Admin Audit Log */}
+      <section className="panel">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px", flexWrap: "wrap", gap: "8px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <History size={18} color="#2563eb" />
+            <h2 style={{ margin: 0 }}>Admin Audit Log</h2>
+          </div>
+          <span className="muted" style={{ fontSize: "13px" }}>
+            {data.auditLogs?.length || 0} recent event(s)
+          </span>
+        </div>
+        {data.auditLogs?.length ? (
+          data.auditLogs.map((log, i) => (
+            <div className="list-row" key={log._id || i} style={{ flexWrap: "wrap", gap: "10px" }}>
+              <div>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <span className="badge badge-approved" style={{ fontSize: "11px" }}>
+                    {log.action}
+                  </span>
+                  <b>{log.targetLabel || log.targetType}</b>
+                </div>
+                <small>
+                  By {log.actorName || "System"}{log.actorEmail ? ` (${log.actorEmail})` : ""} •{" "}
+                  {log.createdAt ? new Date(log.createdAt).toLocaleString("en-IN") : ""}
+                </small>
+              </div>
+              <div style={{ textAlign: "right", maxWidth: "360px", fontSize: "12px", color: "#475569" }}>
+                {log.details && Object.keys(log.details).length > 0
+                  ? Object.entries(log.details)
+                      .filter(([, v]) => v !== undefined && v !== null && typeof v !== "object")
+                      .slice(0, 4)
+                      .map(([k, v]) => `${k}: ${v}`)
+                      .join(" • ")
+                  : ""}
               </div>
             </div>
           ))
         ) : (
-          <p className="muted">No transactions recorded yet.</p>
+          <p className="muted">No audit events recorded yet.</p>
         )}
       </section>
+
+      {/* Dispute Flag / Resolve Modal */}
+      {disputeModalTx && (
+        <div className="modal-overlay" onClick={() => !disputeBusy && setDisputeModalTx(null)}>
+          <div className="modal-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "460px" }}>
+            <div className="modal-header">
+              <h3 style={{ margin: 0 }}>
+                {disputeModalTx.mode === "flag"
+                  ? `Mark ${disputeModalTx.tx.reference} as Disputed`
+                  : `Resolve Dispute: ${disputeModalTx.tx.reference}`}
+              </h3>
+              <button className="close-btn" disabled={disputeBusy} onClick={() => setDisputeModalTx(null)}>
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleSubmitDisputeModal}>
+              <div className="modal-body">
+                {disputeModalTx.mode === "resolve" && (
+                  <div style={{ marginBottom: "14px" }}>
+                    <label style={{ display: "block", fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>
+                      Resolution Decision
+                    </label>
+                    <select
+                      value={disputeResolution}
+                      onChange={(e) => setDisputeResolution(e.target.value)}
+                      style={{ width: "100%", padding: "10px 12px", border: "1px solid #d1d5db", borderRadius: "6px" }}
+                    >
+                      <option value="refunded">Refund / Waive (restore customer credit)</option>
+                      <option value="rejected">Reject Dispute (restore transaction)</option>
+                    </select>
+                  </div>
+                )}
+                <label style={{ display: "block", fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>
+                  Admin Note
+                </label>
+                <textarea
+                  rows={3}
+                  value={disputeNote}
+                  onChange={(e) => setDisputeNote(e.target.value)}
+                  placeholder={disputeModalTx.mode === "flag" ? "Reason for marking disputed..." : "Optional resolution note..."}
+                  style={{ width: "100%", padding: "10px 12px", border: "1px solid #d1d5db", borderRadius: "6px", resize: "vertical" }}
+                />
+              </div>
+              <div className="modal-footer">
+                <button type="submit" className={disputeModalTx.mode === "flag" ? "danger" : "primary"} disabled={disputeBusy}>
+                  {disputeBusy ? "Saving..." : disputeModalTx.mode === "flag" ? "Mark Disputed" : "Save Resolution"}
+                </button>
+                <button type="button" className="secondary" disabled={disputeBusy} onClick={() => setDisputeModalTx(null)}>
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* ========================================================================= */}
       {/* KYC DOCUMENT VIEWER MODAL */}

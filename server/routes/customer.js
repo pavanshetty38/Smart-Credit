@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { auth, roles } from '../middleware/auth.js';
 import { kycUpload, processUploadedFile } from '../middleware/upload.js';
@@ -5,8 +6,25 @@ import User from '../models/User.js';
 import Transaction from '../models/Transaction.js';
 import Repayment from '../models/Repayment.js';
 import Settlement from '../models/Settlement.js';
-import { ref, notifyUser } from '../utils.js';
+import EmailOtp from '../models/EmailOtp.js';
+import { sendOtpEmail } from '../mailer.js';
+import {
+  ref,
+  notifyUser,
+  logAudit,
+  calculateCreditScore,
+  getHighValueOtpThreshold,
+  syncCustomerCreditLock
+} from '../utils.js';
 import { runAutoSettlementForCustomer } from '../jobs/autoSettlement.js';
+
+const hashValue = (value) =>
+  crypto.createHmac('sha256', process.env.JWT_SECRET).update(String(value)).digest('hex');
+
+function safeEqualHex(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+}
 
 const router = Router();
 
@@ -56,6 +74,7 @@ export async function getBalance(id) {
 // --------------------------------------------------
 router.get('/dashboard', async (req, res) => {
   try {
+    const creditLock = await syncCustomerCreditLock(req.user._id);
     const balance = await getBalance(req.user._id);
 
     const [
@@ -63,7 +82,9 @@ router.get('/dashboard', async (req, res) => {
       transactions,
       repayments,
       due,
-      settlements
+      settlements,
+      allTxForScore,
+      allRepaymentsForScore
     ] = await Promise.all([
       User.findById(req.user._id).select('-password'),
 
@@ -96,8 +117,23 @@ router.get('/dashboard', async (req, res) => {
         customer: req.user._id
       })
         .sort('-createdAt')
-        .limit(20)
+        .limit(20),
+
+      Transaction.find({
+        customer: req.user._id
+      }).select('amount paidAmount status dueDate settledAt'),
+
+      Repayment.find({
+        customer: req.user._id
+      }).select('_id amount createdAt')
     ]);
+
+    const creditScore = calculateCreditScore({
+      creditLimit: balance.creditLimit,
+      outstanding: balance.outstanding,
+      transactions: allTxForScore,
+      repayments: allRepaymentsForScore
+    });
 
     res.json({
       user,
@@ -105,7 +141,11 @@ router.get('/dashboard', async (req, res) => {
       transactions,
       repayments,
       due,
-      settlements
+      settlements,
+      creditScore,
+      creditLock,
+      highValueOtpThreshold: getHighValueOtpThreshold(),
+      overdueCount: creditScore.overdueCount
     });
   } catch (error) {
     console.error('Customer dashboard error:', error);
@@ -283,6 +323,95 @@ router.post('/auto-settlement/run', async (req, res) => {
 });
 
 // --------------------------------------------------
+// HIGH-VALUE PURCHASE STEP-UP OTP
+// --------------------------------------------------
+router.post('/purchase/send-otp', async (req, res) => {
+  try {
+    const merchant = await User.findOne({
+      _id: req.body.merchantId,
+      role: 'merchant',
+      kycStatus: 'approved'
+    });
+    const customer = await User.findById(req.user._id);
+    const amount = Number(req.body.amount);
+
+    if (!merchant) {
+      return res.status(400).json({ message: 'Merchant not found or not approved' });
+    }
+    if (!customer || customer.kycStatus !== 'approved') {
+      return res.status(403).json({ message: 'Customer KYC must be approved' });
+    }
+    if (!amount || amount <= 0) {
+      return res.status(400).json({ message: 'Invalid amount' });
+    }
+
+    const creditLock = await syncCustomerCreditLock(customer._id);
+    if (creditLock.creditDisabled) {
+      return res.status(403).json({
+        creditDisabled: true,
+        message: creditLock.creditDisabledReason
+      });
+    }
+
+    const balance = await getBalance(customer._id);
+    if (amount > balance.availableCredit) {
+      return res.status(400).json({
+        message: `Insufficient available credit. Available ₹${balance.availableCredit.toFixed(2)}`
+      });
+    }
+
+    const existing = await EmailOtp.findOne({ email: customer.email });
+    if (existing && existing.purpose === 'purchase_otp' && existing.lastSentAt) {
+      const elapsed = Date.now() - existing.lastSentAt.getTime();
+      if (elapsed < 60 * 1000) {
+        const waitSec = Math.ceil((60 * 1000 - elapsed) / 1000);
+        return res.status(429).json({
+          message: `Please wait ${waitSec}s before requesting another OTP`,
+          retryAfter: waitSec
+        });
+      }
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    await EmailOtp.findOneAndUpdate(
+      { email: customer.email },
+      {
+        email: customer.email,
+        purpose: 'purchase_otp',
+        otpHash: hashValue(otp),
+        attempts: 0,
+        lastSentAt: new Date(),
+        verified: false,
+        verificationTokenHash: '',
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000)
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    try {
+      await sendOtpEmail(customer.email, otp, {
+        purpose: 'purchase_otp',
+        amount,
+        merchantName: merchant.name
+      });
+    } catch (mailErr) {
+      await EmailOtp.deleteOne({ email: customer.email });
+      throw mailErr;
+    }
+
+    res.json({
+      message: `Security OTP sent to ${customer.email} to confirm your ₹${amount.toLocaleString('en-IN')} purchase.`,
+      resendAfterSeconds: 60
+    });
+  } catch (error) {
+    console.error('Purchase OTP error:', error);
+    res.status(error.status || 500).json({
+      message: error.message || 'Failed to send purchase OTP'
+    });
+  }
+});
+
+// --------------------------------------------------
 // CUSTOMER CREDIT PURCHASE
 // --------------------------------------------------
 router.post('/purchase', async (req, res) => {
@@ -325,6 +454,14 @@ router.post('/purchase', async (req, res) => {
       });
     }
 
+    const creditLock = await syncCustomerCreditLock(customer._id);
+    if (creditLock.creditDisabled) {
+      return res.status(403).json({
+        creditDisabled: true,
+        message: creditLock.creditDisabledReason
+      });
+    }
+
     const balance = await getBalance(
       customer._id
     );
@@ -334,6 +471,55 @@ router.post('/purchase', async (req, res) => {
         message:
           `Insufficient available credit. Available ₹${balance.availableCredit.toFixed(2)}`
       });
+    }
+
+    const threshold = getHighValueOtpThreshold();
+    if (amount >= threshold) {
+      const otp = String(req.body.otp || '').trim();
+      if (!/^\d{6}$/.test(otp)) {
+        return res.status(403).json({
+          requiresOtp: true,
+          threshold,
+          message: `Purchases of ₹${threshold.toLocaleString('en-IN')} or more require email OTP verification.`
+        });
+      }
+
+      const otpRecord = await EmailOtp.findOne({
+        email: customer.email,
+        purpose: 'purchase_otp'
+      });
+
+      if (!otpRecord || otpRecord.expiresAt.getTime() < Date.now()) {
+        if (otpRecord) await EmailOtp.deleteOne({ email: customer.email });
+        return res.status(400).json({
+          requiresOtp: true,
+          threshold,
+          message: 'Purchase OTP expired or not found. Please request a new OTP.'
+        });
+      }
+
+      if (otpRecord.attempts >= 5) {
+        return res.status(429).json({
+          requiresOtp: true,
+          threshold,
+          message: 'Too many invalid OTP attempts. Please request a new OTP.'
+        });
+      }
+
+      if (!safeEqualHex(otpRecord.otpHash, hashValue(otp))) {
+        otpRecord.attempts += 1;
+        await otpRecord.save();
+        const remaining = Math.max(0, 5 - otpRecord.attempts);
+        return res.status(400).json({
+          requiresOtp: true,
+          threshold,
+          message: remaining > 0
+            ? `Invalid purchase OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+            : 'Too many invalid OTP attempts. Please request a new OTP.'
+        });
+      }
+
+      await EmailOtp.deleteOne({ email: customer.email });
     }
 
     const sale = await Transaction.create({
@@ -425,7 +611,7 @@ router.post('/repay', async (req, res) => {
         req.body.method || 'SIMULATED_UPI'
     });
 
-    await settleTransactionsForCustomer(
+    const affectedMerchants = await settleTransactionsForCustomer(
       req.user._id,
       amount
     );
@@ -433,6 +619,9 @@ router.post('/repay', async (req, res) => {
     const updatedBalance = await getBalance(
       req.user._id
     );
+
+    const creditLock = await syncCustomerCreditLock(req.user._id);
+    const updatedUser = await User.findById(req.user._id).select('-password');
 
     await notifyUser(
       req.user._id,
@@ -445,12 +634,34 @@ router.post('/repay', async (req, res) => {
       }
     );
 
+    if (Array.isArray(affectedMerchants) && affectedMerchants.length > 0) {
+      await Promise.all(
+        affectedMerchants.map(({ merchantId, settledAmount, count }) =>
+          notifyUser(
+            merchantId,
+            'Customer repayment settled',
+            `${req.user.name} repaid ₹${settledAmount.toLocaleString('en-IN')} towards ${count} credit sale${count === 1 ? '' : 's'}.`,
+            'settlement',
+            {
+              repaymentId: repayment._id,
+              customerId: req.user._id,
+              amount: settledAmount
+            }
+          )
+        )
+      );
+    }
+
     res.status(201).json({
       repayment,
       balance: updatedBalance,
+      user: updatedUser,
+      creditLock,
       message:
         updatedBalance.outstanding === 0
-          ? 'Payment completed successfully'
+          ? creditLock.creditDisabled
+            ? 'Payment completed successfully'
+            : 'Payment completed successfully! Your account is enabled for credit purchases.'
           : 'Repayment successful'
     });
   } catch (error) {
@@ -469,13 +680,15 @@ export async function settleTransactionsForCustomer(customerId, amount) {
   let remainingPayment = Number(amount) || 0;
 
   if (remainingPayment <= 0) {
-    return;
+    return [];
   }
 
   const transactions = await Transaction.find({
     customer: customerId,
     status: 'approved'
   }).sort('createdAt');
+
+  const merchantMap = new Map();
 
   for (const tx of transactions) {
     if (remainingPayment <= 0) {
@@ -517,8 +730,91 @@ export async function settleTransactionsForCustomer(customerId, amount) {
     }
 
     await tx.save();
+
+    if (tx.merchant && paymentForThisTransaction > 0) {
+      const mKey = String(tx.merchant);
+      const prev = merchantMap.get(mKey) || { merchantId: tx.merchant, settledAmount: 0, count: 0 };
+      prev.settledAmount += paymentForThisTransaction;
+      prev.count += 1;
+      merchantMap.set(mKey, prev);
+    }
   }
+
+  return Array.from(merchantMap.values());
 }
+
+// --------------------------------------------------
+// RAISE A TRANSACTION DISPUTE
+// --------------------------------------------------
+router.post('/transactions/:id/dispute', async (req, res) => {
+  try {
+    const reason = String(req.body.reason || '').trim();
+    if (!reason || reason.length < 5) {
+      return res.status(400).json({ message: 'Please provide a dispute reason (at least 5 characters).' });
+    }
+
+    const tx = await Transaction.findOne({
+      _id: req.params.id,
+      customer: req.user._id
+    }).populate('merchant', 'name email role');
+
+    if (!tx) {
+      return res.status(404).json({ message: 'Transaction not found' });
+    }
+
+    if (tx.status === 'disputed') {
+      return res.status(400).json({ message: 'This transaction is already disputed.' });
+    }
+
+    tx.status = 'disputed';
+    tx.disputeNote = reason;
+    tx.disputeRaisedBy = 'customer';
+    tx.disputeRaisedAt = new Date();
+    tx.disputeResolution = '';
+    tx.disputeResolvedAt = undefined;
+    await tx.save();
+
+    if (tx.merchant) {
+      await notifyUser(
+        tx.merchant,
+        `Dispute raised (${tx.reference})`,
+        `${req.user.name} raised a dispute on transaction ${tx.reference} (₹${Number(tx.amount || 0).toLocaleString('en-IN')}). Reason: ${reason}`,
+        'dispute',
+        { transactionId: tx._id, reference: tx.reference, reason }
+      );
+    }
+
+    const admins = await User.find({ role: 'admin' }).select('_id');
+    await Promise.all(
+      admins.map((admin) =>
+        notifyUser(
+          admin,
+          `Customer dispute raised (${tx.reference})`,
+          `${req.user.name} disputed ₹${Number(tx.amount || 0).toLocaleString('en-IN')} at ${tx.merchant?.name || 'merchant'}. Reason: ${reason}`,
+          'dispute',
+          { transactionId: tx._id, reference: tx.reference }
+        )
+      )
+    );
+
+    await logAudit({
+      actor: req.user,
+      action: 'DISPUTE_RAISED',
+      targetType: 'transaction',
+      targetId: tx._id,
+      targetLabel: tx.reference,
+      details: { reason, amount: tx.amount, raisedBy: 'customer' }
+    });
+
+    res.json({
+      transaction: tx,
+      message: `Dispute submitted for ${tx.reference}. Admin and merchant have been notified.`
+    });
+  } catch (error) {
+    console.error('Raise dispute error:', error);
+    res.status(500).json({ message: error.message || 'Unable to submit dispute' });
+  }
+});
 // --------------------------------------------------
 // GET APPROVED MERCHANTS
 // --------------------------------------------------

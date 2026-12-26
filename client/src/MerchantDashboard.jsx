@@ -16,10 +16,12 @@ import {
   ArrowUpRight,
   ShieldCheck,
   Calendar,
-  Users
+  Users,
+  FileText
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import api from "./api";
+import { downloadCsv, getDueBadge, printTransactionReceipt } from "./exportUtils";
 
 export default function MerchantDashboard() {
   const navigate = useNavigate();
@@ -518,6 +520,7 @@ export default function MerchantDashboard() {
                   {(data.customers || []).map((c) => (
                     <option key={c._id} value={c._id}>
                       {c.name} ({c.email}) - Limit: ₹{Number(c.creditLimit || 0).toLocaleString("en-IN")}
+                      {c.creditDisabled ? " [CREDIT DISABLED]" : ""}
                     </option>
                   ))}
                 </select>
@@ -527,14 +530,25 @@ export default function MerchantDashboard() {
             </div>
 
             {selectedCustomerObj && (
-              <div className="selected-merchant-banner" style={{ background: "#eff6ff", borderColor: "#bfdbfe" }}>
+              <div
+                className="selected-merchant-banner"
+                style={
+                  selectedCustomerObj.creditDisabled
+                    ? { background: "#fef2f2", borderColor: "#fecaca" }
+                    : { background: "#eff6ff", borderColor: "#bfdbfe" }
+                }
+              >
                 <div>
                   <strong>{selectedCustomerObj.name}</strong>
-                  <p style={{ margin: 0, fontSize: "12px", color: "#64748b" }}>
-                    Credit Limit: ₹{Number(selectedCustomerObj.creditLimit || 0).toLocaleString("en-IN")}
+                  <p style={{ margin: 0, fontSize: "12px", color: selectedCustomerObj.creditDisabled ? "#991b1b" : "#64748b" }}>
+                    {selectedCustomerObj.creditDisabled
+                      ? selectedCustomerObj.creditDisabledReason || "Disabled for further credit purchases until present balance is paid."
+                      : `Credit Limit: ₹${Number(selectedCustomerObj.creditLimit || 0).toLocaleString("en-IN")}`}
                   </p>
                 </div>
-                <span className="badge badge-customer">APPROVED</span>
+                <span className={`badge ${selectedCustomerObj.creditDisabled ? "badge-rejected" : "badge-customer"}`}>
+                  {selectedCustomerObj.creditDisabled ? "CREDIT DISABLED" : "APPROVED"}
+                </span>
               </div>
             )}
 
@@ -580,9 +594,20 @@ export default function MerchantDashboard() {
             <button
               type="submit"
               className="primary purchase-submit-btn"
-              disabled={busy || !customerId || !saleAmount || Number(saleAmount) <= 0 || !dueDate}
+              disabled={
+                Boolean(selectedCustomerObj?.creditDisabled) ||
+                busy ||
+                !customerId ||
+                !saleAmount ||
+                Number(saleAmount) <= 0 ||
+                !dueDate
+              }
             >
-              {busy ? "Recording Sale..." : `Record ₹${Number(saleAmount || 0).toLocaleString("en-IN")} Sale`}
+              {selectedCustomerObj?.creditDisabled
+                ? "Customer Credit Disabled"
+                : busy
+                  ? "Recording Sale..."
+                  : `Record ₹${Number(saleAmount || 0).toLocaleString("en-IN")} Sale`}
             </button>
           </form>
         </section>
@@ -592,48 +617,102 @@ export default function MerchantDashboard() {
       {/* TRANSACTION & SETTLEMENT HISTORY */}
       {/* ========================================================================= */}
       <section className="panel" style={{ width: "86%", margin: "30px auto" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "18px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px", marginBottom: "18px" }}>
           <div>
             <h2>Transaction & Settlement History</h2>
             <p className="muted" style={{ margin: 0 }}>
               All sales processed via QR and manual entries
             </p>
           </div>
-          <span className="muted" style={{ fontSize: "13px" }}>
-            Total {sales.length} record(s)
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+            <span className="muted" style={{ fontSize: "13px" }}>
+              Total {sales.length} record(s)
+            </span>
+            {sales.length > 0 && (
+              <button
+                type="button"
+                className="secondary small"
+                onClick={() =>
+                  downloadCsv(
+                    "merchant-sales.csv",
+                    ["Reference", "Date", "Due Date", "Customer", "Customer Email", "Description", "Amount (INR)", "Paid (INR)", "Status", "Settlement Status", "Dispute Note"],
+                    sales.map((t) => [
+                      t.reference || "",
+                      t.createdAt ? new Date(t.createdAt).toLocaleString("en-IN") : "",
+                      t.dueDate ? new Date(t.dueDate).toLocaleDateString("en-IN") : "",
+                      t.customer?.name || "",
+                      t.customer?.email || "",
+                      t.description || "",
+                      t.amount || 0,
+                      t.paidAmount || 0,
+                      t.status || "",
+                      t.settlementStatus || "",
+                      t.disputeNote || "",
+                    ])
+                  )
+                }
+              >
+                <Download size={14} style={{ marginRight: "4px" }} /> Export CSV
+              </button>
+            )}
+          </div>
         </div>
 
         {sales.length ? (
-          sales.map((t, i) => (
-            <div className="list-row" key={t._id || i}>
-              <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
-                <div className="tx-type-icon tx-credit" style={{ background: "#fdf4ff", color: "#a21caf" }}>
-                  <TrendingUp size={16} />
+          sales.map((t, i) => {
+            const dueBadge = getDueBadge(t);
+            return (
+              <div className="list-row" key={t._id || i} style={{ flexWrap: "wrap", gap: "12px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
+                  <div className="tx-type-icon tx-credit" style={{ background: "#fdf4ff", color: "#a21caf" }}>
+                    <TrendingUp size={16} />
+                  </div>
+                  <div>
+                    <b>{t.reference || "Transaction"}</b>
+                    <p>
+                      Customer: <strong>{t.customer?.name || "Customer"}</strong> ({t.customer?.email || "N/A"}) •{" "}
+                      {t.description || "Credit Sale"}
+                    </p>
+                    <small>
+                      {t.createdAt ? new Date(t.createdAt).toLocaleString() : ""}
+                      {t.dueDate ? ` • Due: ${new Date(t.dueDate).toLocaleDateString("en-IN")}` : ""}
+                    </small>
+                    {t.disputeNote && (
+                      <div style={{ fontSize: "12px", color: "#991b1b", marginTop: "4px" }}>
+                        Dispute{t.disputeResolution ? ` (${t.disputeResolution.toUpperCase()})` : ""}: {t.disputeNote}
+                      </div>
+                    )}
+                  </div>
                 </div>
-                <div>
-                  <b>{t.reference || "Transaction"}</b>
-                  <p>
-                    Customer: <strong>{t.customer?.name || "Customer"}</strong> ({t.customer?.email || "N/A"}) •{" "}
-                    {t.description || "Credit Sale"}
-                  </p>
-                  <small>{t.createdAt ? new Date(t.createdAt).toLocaleString() : ""}</small>
-                </div>
-              </div>
 
-              <div style={{ textAlign: "right" }}>
-                <strong style={{ fontSize: "16px", color: "#0f172a" }}>
-                  +₹{Number(t.amount || 0).toLocaleString("en-IN")}
-                </strong>
-                <div style={{ marginTop: "4px", display: "flex", gap: "6px", justifyContent: "flex-end" }}>
-                  <span className={`badge badge-${t.settlementStatus === "settled" ? "approved" : "pending"}`}>
-                    {t.settlementStatus === "settled" ? "SETTLED" : "PENDING SETTLEMENT"}
-                  </span>
-                  <span className={`badge badge-${t.status}`}>{t.status?.toUpperCase()}</span>
+                <div style={{ textAlign: "right" }}>
+                  <strong style={{ fontSize: "16px", color: "#0f172a" }}>
+                    +₹{Number(t.amount || 0).toLocaleString("en-IN")}
+                  </strong>
+                  <div style={{ marginTop: "4px", display: "flex", gap: "6px", justifyContent: "flex-end", flexWrap: "wrap" }}>
+                    {dueBadge && (
+                      <span className={`badge ${dueBadge.type === "overdue" ? "badge-rejected" : "badge-pending"}`}>
+                        {dueBadge.label}
+                      </span>
+                    )}
+                    <span className={`badge badge-${t.settlementStatus === "settled" ? "approved" : "pending"}`}>
+                      {t.settlementStatus === "settled" ? "SETTLED" : "PENDING SETTLEMENT"}
+                    </span>
+                    <span className={`badge badge-${t.status}`}>{t.status?.toUpperCase()}</span>
+                  </div>
+                  <div style={{ marginTop: "8px" }}>
+                    <button
+                      type="button"
+                      className="secondary small"
+                      onClick={() => printTransactionReceipt(t, { merchantName: merchantUser?.name })}
+                    >
+                      <FileText size={13} style={{ marginRight: "4px" }} /> Receipt
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          ))
+            );
+          })
         ) : (
           <p className="muted">No sales recorded yet. Provide your QR code to customers to begin accepting payments.</p>
         )}
