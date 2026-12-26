@@ -11,6 +11,7 @@ const getApiBaseUrl = () => {
 
 const api = axios.create({
   baseURL: getApiBaseUrl(),
+  timeout: 25000,
 });
 
 api.interceptors.request.use((config) => {
